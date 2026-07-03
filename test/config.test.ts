@@ -27,7 +27,10 @@ describe("workflow config validation", () => {
     expect(config.agent.maxTurns).toBe(20);
     expect(config.codex.command).toBe(CODEX_APP_SERVER_STDIO_COMMAND);
     expect(config.codex.executable).toBe("codex");
+    expect(config.codex.readTimeoutMs).toBe(15_000);
     expect(config.workspace.root).toBe(path.join(os.tmpdir(), "symphony_workspaces"));
+    expect(config.workspace.mode).toBe("directory");
+    expect(config.workspace.source).toBeUndefined();
   });
 
   it("accepts project slug scoping and normalizes required labels", () => {
@@ -118,6 +121,71 @@ describe("workflow config validation", () => {
     );
 
     expect(config.workspace.root).toBe(path.join(os.tmpdir(), "configured-workspaces"));
+  });
+
+  it("accepts explicit git worktree workspace mode with a source checkout", () => {
+    const config = validateWorkflowConfig(
+      {
+        tracker: {
+          kind: "linear",
+          project_id: "project-1",
+          required_labels: ["symphony-ready"]
+        },
+        workspace: {
+          root: "workspaces",
+          mode: "git-worktree",
+          source: "$SYMPHONY_SOURCE"
+        }
+      },
+      {
+        workflowFilePath: path.join(os.tmpdir(), "repo", "WORKFLOW.md"),
+        env: {
+          SYMPHONY_SOURCE: path.join(os.tmpdir(), "repo")
+        }
+      }
+    );
+
+    expect(config.workspace).toEqual({
+      root: path.join(os.tmpdir(), "repo", "workspaces"),
+      mode: "git-worktree",
+      source: path.join(os.tmpdir(), "repo")
+    });
+  });
+
+  it("rejects unsafe workspace mode combinations", () => {
+    const baseTracker = {
+      kind: "linear",
+      project_id: "project-1",
+      required_labels: ["symphony-ready"]
+    };
+
+    expect(() =>
+      validateWorkflowConfig({
+        tracker: baseTracker,
+        workspace: {
+          mode: "git-worktree"
+        }
+      })
+    ).toThrow(expect.objectContaining({ code: "workflow_config_invalid" }));
+
+    expect(() =>
+      validateWorkflowConfig({
+        tracker: baseTracker,
+        workspace: {
+          mode: "directory",
+          source: "repo"
+        }
+      })
+    ).toThrow(expect.objectContaining({ code: "workflow_config_invalid" }));
+
+    expect(() =>
+      validateWorkflowConfig({
+        tracker: baseTracker,
+        workspace: {
+          mode: "real-repo"
+        }
+      })
+    ).toThrow(expect.objectContaining({ code: "workflow_config_invalid" }));
   });
 
   it("resolves env-backed tracker API keys without global override behavior", () => {

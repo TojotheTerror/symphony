@@ -71,6 +71,18 @@ export async function resolveCodexExecutableForSpawn(
     await assertWindowsCandidateExists(resolvedExecutable, accessFile);
     const rejectionReason = classifyRejectedWindowsCandidate(resolvedExecutable);
     if (rejectionReason !== undefined) {
+      const npmShimBinary = await resolveWindowsNpmCodexShimBinary(resolvedExecutable, rejectionReason, accessFile);
+      if (npmShimBinary !== undefined) {
+        return {
+          requestedExecutable: executable,
+          resolvedExecutable: npmShimBinary,
+          platform,
+          source: "configured-path",
+          pathCandidates: [resolvedExecutable, npmShimBinary],
+          rejectedCandidates: [resolvedExecutable]
+        };
+      }
+
       throw launcherError(`Codex executable is not spawnable: ${rejectionReason}.`, {
         requestedExecutable: executable,
         resolvedExecutable,
@@ -105,6 +117,17 @@ export async function resolveCodexExecutableForSpawn(
         rejectedCandidates
       };
     }
+    const npmShimBinary = await resolveWindowsNpmCodexShimBinary(candidate, rejectionReason, accessFile);
+    if (npmShimBinary !== undefined) {
+      return {
+        requestedExecutable: executable,
+        resolvedExecutable: npmShimBinary,
+        platform,
+        source: "path",
+        pathCandidates: appendUniqueWindowsPath(candidates, npmShimBinary),
+        rejectedCandidates: [...rejectedCandidates, candidate]
+      };
+    }
     rejectedCandidates.push(candidate);
   }
 
@@ -131,6 +154,89 @@ function selectRejectedCandidateReason(rejectedCandidates: readonly string[]): s
 
 function launcherError(message: string, diagnostics: CodexLauncherDiagnostics): CodexLauncherError {
   return new CodexLauncherError(message, diagnostics);
+}
+
+async function resolveWindowsNpmCodexShimBinary(
+  candidate: string,
+  rejectionReason: string,
+  accessFile: (filePath: string) => Promise<void>
+): Promise<string | undefined> {
+  if (!shouldResolveWindowsNpmCodexShim(candidate, rejectionReason)) {
+    return undefined;
+  }
+
+  for (const binaryCandidate of windowsNpmCodexBinaryCandidates(candidate)) {
+    try {
+      await accessFile(binaryCandidate);
+      return binaryCandidate;
+    } catch {
+      // Continue searching architecture-specific optional package binaries.
+    }
+  }
+
+  return undefined;
+}
+
+function shouldResolveWindowsNpmCodexShim(candidate: string, rejectionReason: string): boolean {
+  if (rejectionReason !== "shell_shim" && rejectionReason !== "extensionless_windows_target") {
+    return false;
+  }
+
+  const basename = path.win32.basename(candidate).toLowerCase();
+  return basename === "codex" || basename === "codex.cmd" || basename === "codex.bat" || basename === "codex.ps1";
+}
+
+function windowsNpmCodexBinaryCandidates(shimPath: string): string[] {
+  return windowsNpmCodexPackageRoots(shimPath).flatMap((packageRoot) => [
+    path.win32.join(
+      packageRoot,
+      "node_modules",
+      "@openai",
+      "codex-win32-x64",
+      "vendor",
+      "x86_64-pc-windows-msvc",
+      "bin",
+      "codex.exe"
+    ),
+    path.win32.join(
+      packageRoot,
+      "node_modules",
+      "@openai",
+      "codex-win32-arm64",
+      "vendor",
+      "aarch64-pc-windows-msvc",
+      "bin",
+      "codex.exe"
+    )
+  ]);
+}
+
+function windowsNpmCodexPackageRoots(shimPath: string): string[] {
+  const shimDirectory = path.win32.dirname(shimPath);
+  const roots = [path.win32.join(shimDirectory, "node_modules", "@openai", "codex")];
+
+  if (path.win32.basename(shimDirectory).toLowerCase() === ".bin") {
+    roots.push(path.win32.join(path.win32.dirname(shimDirectory), "@openai", "codex"));
+  }
+
+  return dedupeWindowsPaths(roots);
+}
+
+function appendUniqueWindowsPath(paths: readonly string[], candidate: string): string[] {
+  if (paths.some((existing) => existing.toLowerCase() === candidate.toLowerCase())) {
+    return [...paths];
+  }
+  return [...paths, candidate];
+}
+
+function dedupeWindowsPaths(paths: readonly string[]): string[] {
+  const deduped: string[] = [];
+  for (const candidate of paths) {
+    if (!deduped.some((existing) => existing.toLowerCase() === candidate.toLowerCase())) {
+      deduped.push(candidate);
+    }
+  }
+  return deduped;
 }
 
 async function findWindowsPathCandidates(

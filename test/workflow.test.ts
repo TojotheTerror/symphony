@@ -140,5 +140,14 @@ Work on {{ issue.identifier }}.
     expect(workflow.typedConfig.tracker.reviewStates).toEqual(["In Review"]);
     expect(workflow.typedConfig.tracker.terminalStates).toEqual(["Done", "Canceled", "Duplicate"]);
     expect(workflow.typedConfig.agent.maxConcurrentAgents).toBe(2);
+    expect(workflow.typedConfig.workspace.mode).toBe("git-worktree");
+    expect(workflow.promptTemplate).toContain("Git-worktree live-run evidence:");
+    expect(workflow.promptTemplate).toContain("git status --short --branch --untracked-files=all");
+    expect(workflow.promptTemplate).toContain("Git-worktree dependency policy:");
+    expect(workflow.promptTemplate).toContain("Do not run npm/package validation commands");
+    expect(workflow.promptTemplate).toContain("npm run typecheck");
+    expect(workflow.promptTemplate).toContain("Executable discovery policy:");
+    expect(workflow.promptTemplate).toContain(String.raw`Get-ChildItem C:\Users\rpgmo\.codex -Recurse`);
+    expect(workflow.promptTemplate).toContain("recursive executable searches outside the live workspace");
   });
 });

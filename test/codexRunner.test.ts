@@ -1,6 +1,8 @@
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+
+import { execa } from "execa";
 
 import {
   createLiveCodexRunnerAdapter,
@@ -13,6 +15,7 @@ import {
 import type { CodexAppServerClient } from "../src/codex/appServerClient.js";
 import { CODEX_APP_SERVER_STDIO_COMMAND } from "../src/codex/launchContract.js";
 import { validateWorkflowConfig } from "../src/workflow/config.js";
+import { ensureIssueWorkspace } from "../src/workspace/manager.js";
 
 const config = validateWorkflowConfig({
   tracker: {
@@ -145,8 +148,10 @@ describe("Codex runner adapter contract", () => {
       await expect(access(plan.workspace.path)).rejects.toThrow();
 
       let clientSawPreparedWorkspace = false;
+      let capturedPrompt = "";
       const client: CodexAppServerClient = {
         async run(input) {
+          capturedPrompt = input.prompt;
           await access(input.plan.workspace.path);
           clientSawPreparedWorkspace = true;
           input.onEvent?.({
@@ -201,8 +206,52 @@ describe("Codex runner adapter contract", () => {
           key: plan.workspace.workspaceKey,
           path: plan.workspace.path,
           createdNow: true
+        },
+        dependencyPolicy: {
+          policy: "prohibit-package-validation-until-dependencies-verified",
+          validationCommandsAllowed: false,
+          verificationStatus: "missing",
+          prohibitedUntilVerified: expect.arrayContaining(["npm test", "npm run typecheck"]),
+          missing: ["package.json", "node_modules"]
         }
       });
+      expect(result.events?.find((event) => event.event === "live_issue_started")).toMatchObject({
+        repoEvidence: {
+          cwd: plan.invocation.cwd,
+          commands: [
+            "git rev-parse --show-toplevel",
+            "git remote -v",
+            "git status --short --branch --untracked-files=all"
+          ],
+          forbiddenCommands: [String.raw`git -C C:\src\symphony ...`]
+        },
+        dependencyPolicy: {
+          policy: "prohibit-package-validation-until-dependencies-verified",
+          validationCommandsAllowed: false,
+          verificationStatus: "pending_workspace_preparation"
+        },
+        executableDiscovery: {
+          policy: "deterministic-configured-paths-only",
+          prohibitedCommands: expect.arrayContaining([
+            String.raw`Get-ChildItem C:\Users\rpgmo\.codex -Recurse`,
+            "recursive executable searches outside the live workspace",
+            "recursive executable searches outside deterministic configured executable/package paths"
+          ])
+        }
+      });
+      expect(capturedPrompt).toContain("## Live Git Worktree Evidence");
+      expect(capturedPrompt).toContain("## Live Git Worktree Dependency Policy");
+      expect(capturedPrompt).toContain("## Live Executable Discovery Policy");
+      expect(capturedPrompt).toContain(plan.invocation.cwd);
+      expect(capturedPrompt).toContain("git rev-parse --show-toplevel");
+      expect(capturedPrompt).toContain("git remote -v");
+      expect(capturedPrompt).toContain("git status --short --branch --untracked-files=all");
+      expect(capturedPrompt).toContain(String.raw`git -C C:\src\symphony ...`);
+      expect(capturedPrompt).toContain("npm test");
+      expect(capturedPrompt).toContain("npm run typecheck");
+      expect(capturedPrompt).toContain("node_modules");
+      expect(capturedPrompt).toContain(String.raw`Get-ChildItem C:\Users\rpgmo\.codex -Recurse`);
+      expect(capturedPrompt).toContain("recursive executable searches outside the live workspace");
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
@@ -256,6 +305,171 @@ describe("Codex runner adapter contract", () => {
       ok: false,
       errors: [expect.objectContaining({ code: "codex_workspace_cwd_mismatch" })]
     });
+  });
+
+  it("fails closed before app-server launch when git worktree workspace is not a git checkout", async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "symphony-live-runner-test-"));
+    try {
+      const source = await createSourceRepo(path.join(tempDir, "source"));
+      const root = path.join(tempDir, "workspaces");
+      await mkdir(path.join(root, "CODEX-74"), { recursive: true });
+      const liveConfig = validateWorkflowConfig({
+        tracker: {
+          kind: "linear",
+          project_id: "project-1",
+          required_labels: ["symphony-ready"]
+        },
+        codex: {
+          command: CODEX_APP_SERVER_STDIO_COMMAND,
+          turn_timeout_ms: 1000,
+          read_timeout_ms: 500,
+          stall_timeout_ms: 2000
+        },
+        workspace: {
+          root,
+          mode: "git-worktree",
+          source
+        }
+      });
+      const plan = planCodexRun({
+        config: liveConfig,
+        issue: {
+          id: "issue-1",
+          identifier: "CODEX-74",
+          title: "Implement git-backed workspace"
+        },
+        prompt: "Prompt",
+        mode: "live"
+      });
+      let clientCalled = false;
+      const client: CodexAppServerClient = {
+        async run() {
+          clientCalled = true;
+          throw new Error("client must not run");
+        }
+      };
+
+      const result = await runCodexPlan(
+        plan,
+        createLiveCodexRunnerAdapter({
+          acknowledged: true,
+          prompt: "Prompt",
+          client
+        }),
+        { allowLive: true }
+      );
+
+      expect(clientCalled).toBe(false);
+      expect(result).toMatchObject({
+        exitState: "failed",
+        error: {
+          code: "codex_workspace_preparation_failed",
+          message: expect.stringContaining("Expected a git checkout")
+        }
+      });
+      expect(result.events?.map((event) => event.event)).toEqual([
+        "live_issue_started",
+        "live_issue_failed"
+      ]);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows package validation guidance only after dependencies are verified in a live git worktree", async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "symphony-live-runner-test-"));
+    try {
+      const source = await createSourceRepo(path.join(tempDir, "source"), { withNodePackage: true });
+      const root = path.join(tempDir, "workspaces");
+      const prepared = await ensureIssueWorkspace(
+        {
+          root,
+          mode: "git-worktree",
+          source
+        },
+        "CODEX-76"
+      );
+      await mkdir(path.join(prepared.path, "node_modules"), { recursive: true });
+
+      const liveConfig = validateWorkflowConfig({
+        tracker: {
+          kind: "linear",
+          project_id: "project-1",
+          required_labels: ["symphony-ready"]
+        },
+        codex: {
+          command: CODEX_APP_SERVER_STDIO_COMMAND,
+          turn_timeout_ms: 1000,
+          read_timeout_ms: 500,
+          stall_timeout_ms: 2000
+        },
+        workspace: {
+          root,
+          mode: "git-worktree",
+          source
+        }
+      });
+      const plan = planCodexRun({
+        config: liveConfig,
+        issue: {
+          id: "issue-1",
+          identifier: "CODEX-76",
+          title: "Review live-worktree dependency policy"
+        },
+        prompt: "Prompt",
+        mode: "live"
+      });
+      let capturedPrompt = "";
+      const client: CodexAppServerClient = {
+        async run(input) {
+          capturedPrompt = input.prompt;
+          input.onEvent?.({
+            event: "turn_completed",
+            thread_id: "thread-1",
+            turn_id: "turn-1",
+            session_id: "thread-1-turn-1"
+          });
+          return {
+            threadId: "thread-1",
+            turnId: "turn-1",
+            sessionId: "thread-1-turn-1",
+            cleanup: {
+              attempted: true,
+              success: true,
+              exitCode: 0,
+              signal: null,
+              error: null
+            }
+          };
+        }
+      };
+
+      const result = await runCodexPlan(
+        plan,
+        createLiveCodexRunnerAdapter({
+          acknowledged: true,
+          prompt: "Prompt",
+          client
+        }),
+        { allowLive: true }
+      );
+
+      expect(result.exitState).toBe("completed");
+      expect(result.events?.find((event) => event.event === "live_workspace_prepared")).toMatchObject({
+        result: "verified",
+        dependencyPolicy: {
+          policy: "prohibit-package-validation-until-dependencies-verified",
+          validationCommandsAllowed: true,
+          verificationStatus: "verified",
+          missing: []
+        }
+      });
+      expect(capturedPrompt).toContain("Dependency availability has been verified in this live workspace.");
+      expect(capturedPrompt).toContain("npm test");
+      expect(capturedPrompt).toContain("node_modules");
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   it("keeps the stdio command contract while accepting a configured direct executable path", () => {
@@ -423,3 +637,35 @@ describe("Codex runner adapter contract", () => {
     expect(clientCalled).toBe(false);
   });
 });
+
+async function createSourceRepo(
+  sourcePath: string,
+  options: { withNodePackage?: boolean } = {}
+): Promise<string> {
+  await mkdir(sourcePath, { recursive: true });
+  await execa("git", ["init"], { cwd: sourcePath });
+  await execa("git", ["config", "user.email", "symphony-test@example.invalid"], { cwd: sourcePath });
+  await execa("git", ["config", "user.name", "Symphony Test"], { cwd: sourcePath });
+  await writeFile(path.join(sourcePath, "README.md"), "# test\n", "utf8");
+  if (options.withNodePackage === true) {
+    await writeFile(path.join(sourcePath, ".gitignore"), "node_modules/\n", "utf8");
+    await writeFile(
+      path.join(sourcePath, "package.json"),
+      JSON.stringify({ scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.9" } }, null, 2),
+      "utf8"
+    );
+  }
+  await execa("git", ["add", "."], { cwd: sourcePath });
+  await execa("git", ["commit", "-m", "initial"], { cwd: sourcePath });
+  await execa("git", ["remote", "add", "origin", "https://github.com/TojotheTerror/symphony.git"], {
+    cwd: sourcePath
+  });
+  await execa("git", ["remote", "add", "upstream", "https://github.com/openai/symphony.git"], {
+    cwd: sourcePath
+  });
+  await execa("git", ["remote", "set-url", "--push", "upstream", "DISABLED"], {
+    cwd: sourcePath
+  });
+
+  return sourcePath;
+}
