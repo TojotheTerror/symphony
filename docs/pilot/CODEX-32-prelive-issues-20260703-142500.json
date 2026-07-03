@@ -1,0 +1,21 @@
+[
+  {
+    "id": "CODEX-32",
+    "identifier": "CODEX-32",
+    "title": "M0: Run first docs-only Symphony pilot and score the result",
+    "state": "Todo",
+    "labels": ["human-gate", "symphony-ready", "review", "docs", "symphony"],
+    "projectId": "a0b28a6a-c979-4ea6-b0c4-3702296998d2",
+    "priority": 2,
+    "blockedBy": [
+      { "identifier": "CODEX-28", "state": "Done" },
+      { "identifier": "CODEX-29", "state": "Done" },
+      { "identifier": "CODEX-30", "state": "Done" },
+      { "identifier": "CODEX-31", "state": "Done" },
+      { "identifier": "CODEX-73", "state": "Done" },
+      { "identifier": "CODEX-74", "state": "Done" },
+      { "identifier": "CODEX-75", "state": "Done" },
+      { "identifier": "CODEX-76", "state": "Done" }
+    ]
+  }
+]
