@@ -19,7 +19,7 @@ agent:
 workspace:
   root: C:\Users\rpgmo\AppData\Local\Temp\symphony_workspaces
   mode: git-worktree
-  source: C:\src\symphony
+  source: ../..
 codex:
   command: codex app-server --stdio
   executable: C:\Users\rpgmo\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe
@@ -46,7 +46,7 @@ Safety requirements:
   app-server protocol smoke measured `thread/start` at about 12.4 seconds on this Windows host while
   Codex loaded plugin and shell context.
 - `workspace.mode` is `git-worktree` for the CODEX-74-reviewed local pilot model. The live workspace
-  must be a git worktree under the configured workspace root, sourced from `C:\src\symphony`, with
+  must be a git worktree under the configured workspace root, sourced from the workflow-relative repository root, with
   origin pointing to `TojotheTerror/symphony` and upstream push remaining `DISABLED`.
 - This workflow must be passed explicitly with `--workflow`; the root `WORKFLOW.md` remains scoped
   to the Symphony TypeScript Orchestrator Foundation project.
