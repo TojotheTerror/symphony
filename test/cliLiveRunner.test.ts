@@ -117,13 +117,42 @@ describe("runner CLI one-shot live guardrails", () => {
       expect(events[0]).toMatchObject({
         attempt: 1,
         log_fresh: true,
-        append_enabled: false
+        append_enabled: false,
+        repoEvidence: {
+          cwd: path.join(tempDir, "workspaces", "CODEX-53"),
+          commands: [
+            "git rev-parse --show-toplevel",
+            "git remote -v",
+            "git status --short --branch --untracked-files=all"
+          ],
+          forbiddenCommands: [String.raw`git -C C:\src\symphony ...`]
+        },
+        dependencyPolicy: {
+          policy: "prohibit-package-validation-until-dependencies-verified",
+          validationCommandsAllowed: false,
+          verificationStatus: "pending_workspace_preparation"
+        },
+        executableDiscovery: {
+          policy: "deterministic-configured-paths-only",
+          prohibitedCommands: expect.arrayContaining([
+            String.raw`Get-ChildItem C:\Users\rpgmo\.codex -Recurse`,
+            "recursive executable searches outside the live workspace",
+            "recursive executable searches outside deterministic configured executable/package paths"
+          ])
+        }
       });
       expect(events.find((event) => event.event === "live_workspace_prepared")).toMatchObject({
         result: "created",
         workspace: {
           path: path.join(tempDir, "workspaces", "CODEX-53"),
           createdNow: true
+        },
+        dependencyPolicy: {
+          policy: "prohibit-package-validation-until-dependencies-verified",
+          validationCommandsAllowed: false,
+          verificationStatus: "missing",
+          prohibitedUntilVerified: expect.arrayContaining(["npm test", "npm run typecheck"]),
+          missing: ["package.json", "node_modules"]
         }
       });
     } finally {

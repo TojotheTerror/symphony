@@ -53,7 +53,9 @@ const rawCodexSchema = z
 
 const rawWorkspaceSchema = z
   .object({
-    root: z.string().optional()
+    root: z.string().optional(),
+    mode: z.string().optional(),
+    source: z.string().optional()
   })
   .strip();
 
@@ -110,6 +112,8 @@ export interface CodexConfig {
 
 export interface WorkspaceConfig {
   root: string;
+  mode: "directory" | "git-worktree";
+  source?: string;
 }
 
 export function validateWorkflowConfig(
@@ -201,7 +205,7 @@ function buildCodexConfig(raw: z.infer<typeof rawCodexSchema> | undefined): Code
     command,
     executable: raw?.executable?.trim() || "codex",
     turnTimeoutMs: raw?.turn_timeout_ms ?? 3_600_000,
-    readTimeoutMs: raw?.read_timeout_ms ?? 5_000,
+    readTimeoutMs: raw?.read_timeout_ms ?? 15_000,
     stallTimeoutMs: raw?.stall_timeout_ms ?? 300_000
   };
 
@@ -230,9 +234,36 @@ function buildWorkspaceConfig(
     ? path.dirname(path.resolve(options.workflowFilePath))
     : path.resolve(options.cwd ?? process.cwd());
   const rootValue = raw?.root ?? path.join(os.tmpdir(), "symphony_workspaces");
+  const mode = raw?.mode?.trim() || "directory";
+  if (mode !== "directory" && mode !== "git-worktree") {
+    throw new WorkflowError("workflow_config_invalid", "workspace.mode is unsupported.", [
+      "workspace.mode must be 'directory' or 'git-worktree'."
+    ]);
+  }
+
+  const sourceValue = normalizeOptionalString(raw?.source);
+  if (mode === "git-worktree" && sourceValue === undefined) {
+    throw new WorkflowError("workflow_config_invalid", "workspace.source is required for git-worktree mode.", [
+      "Set workspace.source to the local Symphony checkout used to create per-issue worktrees."
+    ]);
+  }
+
+  if (mode === "directory" && sourceValue !== undefined) {
+    throw new WorkflowError("workflow_config_invalid", "workspace.source requires git-worktree mode.", [
+      "Remove workspace.source or set workspace.mode to 'git-worktree'."
+    ]);
+  }
+
+  const root = resolveWorkspacePath("workspace.root", rootValue, workflowDir, options.env ?? process.env);
+  const source =
+    sourceValue === undefined
+      ? undefined
+      : resolveWorkspacePath("workspace.source", sourceValue, workflowDir, options.env ?? process.env);
 
   return {
-    root: resolveWorkspaceRoot(rootValue, workflowDir, options.env ?? process.env)
+    root,
+    mode,
+    ...(source !== undefined ? { source } : {})
   };
 }
 
@@ -293,14 +324,15 @@ function normalizeLabel(label: string): string {
   return label.trim().toLowerCase();
 }
 
-function resolveWorkspaceRoot(
+function resolveWorkspacePath(
+  fieldName: "workspace.root" | "workspace.source",
   value: string,
   workflowDir: string,
   env: Record<string, string | undefined>
 ): string {
   const rootResult = nonBlankString.safeParse(value);
   if (!rootResult.success) {
-    throw new WorkflowError("workflow_config_invalid", "workspace.root must not be empty.");
+    throw new WorkflowError("workflow_config_invalid", `${fieldName} must not be empty.`);
   }
 
   const trimmed = rootResult.data;
@@ -309,8 +341,8 @@ function resolveWorkspaceRoot(
   const expanded = envMatch?.[1] !== undefined ? envResolved : trimmed;
 
   if (expanded === undefined || expanded.trim().length === 0) {
-    throw new WorkflowError("workflow_config_invalid", "workspace.root environment reference is empty.", [
-      `workspace.root references ${trimmed}.`
+    throw new WorkflowError("workflow_config_invalid", `${fieldName} environment reference is empty.`, [
+      `${fieldName} references ${trimmed}.`
     ]);
   }
 

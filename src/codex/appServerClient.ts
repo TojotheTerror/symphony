@@ -93,6 +93,14 @@ export interface CodexAppServerRunResult {
   cleanup: AppServerCleanupResult;
 }
 
+interface ProtocolRequestContext {
+  requestId: number;
+  requestMethod: string;
+  timeoutMs: number;
+  pid: number | undefined;
+  onEvent: CodexAppServerRunInput["onEvent"] | undefined;
+}
+
 export interface CodexAppServerClient {
   run(input: CodexAppServerRunInput): Promise<CodexAppServerRunResult>;
 }
@@ -297,6 +305,7 @@ async function initialize(
   input: CodexAppServerRunInput,
   now: () => number
 ): Promise<void> {
+  const timeoutMs = input.plan.timeouts.readTimeoutMs;
   await transport.send({
     method: "initialize",
     id: INITIALIZE_ID,
@@ -312,7 +321,18 @@ async function initialize(
     }
   });
 
-  await awaitResponse(transport, INITIALIZE_ID, input.plan.timeouts.readTimeoutMs, now);
+  emitProtocolRequest(input.onEvent, transport.pid, INITIALIZE_ID, "initialize", timeoutMs);
+  await awaitResponse(
+    transport,
+    {
+      requestId: INITIALIZE_ID,
+      requestMethod: "initialize",
+      timeoutMs,
+      pid: transport.pid,
+      onEvent: input.onEvent
+    },
+    now
+  );
   await transport.send({
     method: "initialized",
     params: {}
@@ -328,6 +348,7 @@ async function startThread(
   input: CodexAppServerRunInput,
   now: () => number
 ): Promise<string> {
+  const timeoutMs = input.plan.timeouts.readTimeoutMs;
   await transport.send({
     method: "thread/start",
     id: THREAD_START_ID,
@@ -339,7 +360,18 @@ async function startThread(
     })
   });
 
-  const result = await awaitResponse(transport, THREAD_START_ID, input.plan.timeouts.readTimeoutMs, now);
+  emitProtocolRequest(input.onEvent, transport.pid, THREAD_START_ID, "thread/start", timeoutMs);
+  const result = await awaitResponse(
+    transport,
+    {
+      requestId: THREAD_START_ID,
+      requestMethod: "thread/start",
+      timeoutMs,
+      pid: transport.pid,
+      onEvent: input.onEvent
+    },
+    now
+  );
   const threadId = readNestedString(result, ["thread", "id"]);
   if (threadId === undefined) {
     throw new CodexAppServerError("response_error", "thread/start response did not include thread.id.", result);
@@ -359,6 +391,7 @@ async function startTurn(
   threadId: string,
   now: () => number
 ): Promise<string> {
+  const timeoutMs = input.plan.timeouts.readTimeoutMs;
   await transport.send({
     method: "turn/start",
     id: TURN_START_ID,
@@ -377,7 +410,18 @@ async function startTurn(
     })
   });
 
-  const result = await awaitResponse(transport, TURN_START_ID, input.plan.timeouts.readTimeoutMs, now);
+  emitProtocolRequest(input.onEvent, transport.pid, TURN_START_ID, "turn/start", timeoutMs);
+  const result = await awaitResponse(
+    transport,
+    {
+      requestId: TURN_START_ID,
+      requestMethod: "turn/start",
+      timeoutMs,
+      pid: transport.pid,
+      onEvent: input.onEvent
+    },
+    now
+  );
   const turnId = readNestedString(result, ["turn", "id"]);
   if (turnId === undefined) {
     throw new CodexAppServerError("response_error", "turn/start response did not include turn.id.", result);
@@ -388,21 +432,23 @@ async function startTurn(
 
 async function awaitResponse(
   transport: AppServerTransport,
-  requestId: number,
-  timeoutMs: number,
+  request: ProtocolRequestContext,
   now: () => number
 ): Promise<JsonObject> {
   const startedAt = now();
 
   while (true) {
-    const remainingMs = timeoutMs - (now() - startedAt);
+    const elapsedMs = now() - startedAt;
+    const remainingMs = request.timeoutMs - elapsedMs;
     if (remainingMs <= 0) {
-      throw new CodexAppServerError("response_timeout", `Timed out waiting for app-server response ${requestId}.`);
+      emitProtocolTimeout(request, elapsedMs);
+      throw new CodexAppServerError("response_timeout", `Timed out waiting for app-server response ${request.requestId}.`);
     }
 
     const line = await transport.readLine(remainingMs);
     if (line === null) {
-      throw new CodexAppServerError("response_timeout", `Timed out waiting for app-server response ${requestId}.`);
+      emitProtocolTimeout(request, now() - startedAt);
+      throw new CodexAppServerError("response_timeout", `Timed out waiting for app-server response ${request.requestId}.`);
     }
 
     const payload = parseProtocolLine(line);
@@ -410,20 +456,83 @@ async function awaitResponse(
       continue;
     }
 
-    if (payload.id !== requestId) {
+    if (payload.id !== request.requestId) {
+      emitProtocolIgnored(request, payload, now() - startedAt);
       continue;
     }
 
+    emitProtocolResponse(request, payload, now() - startedAt);
     if ("error" in payload) {
-      throw new CodexAppServerError("response_error", `App-server response ${requestId} returned an error.`, payload);
+      throw new CodexAppServerError("response_error", `App-server response ${request.requestId} returned an error.`, payload);
     }
 
     if (isJsonObject(payload.result)) {
       return payload.result;
     }
 
-    throw new CodexAppServerError("response_error", `App-server response ${requestId} did not include an object result.`, payload);
+    throw new CodexAppServerError(
+      "response_error",
+      `App-server response ${request.requestId} did not include an object result.`,
+      payload
+    );
   }
+}
+
+function emitProtocolRequest(
+  onEvent: CodexAppServerRunInput["onEvent"] | undefined,
+  pid: number | undefined,
+  requestId: number,
+  requestMethod: string,
+  timeoutMs: number
+): void {
+  emit(onEvent, "app_server_request_sent", {
+    codex_app_server_pid: pid ?? null,
+    request_id: requestId,
+    request_method: requestMethod,
+    timeout_ms: timeoutMs
+  });
+}
+
+function emitProtocolResponse(request: ProtocolRequestContext, payload: JsonObject, elapsedMs: number): void {
+  emit(request.onEvent, "app_server_response_received", {
+    codex_app_server_pid: request.pid ?? null,
+    request_id: request.requestId,
+    request_method: request.requestMethod,
+    response_id: readProtocolId(payload),
+    response_method: readProtocolMethod(payload),
+    elapsed_ms: Math.max(0, Math.round(elapsedMs))
+  });
+}
+
+function emitProtocolIgnored(request: ProtocolRequestContext, payload: JsonObject, elapsedMs: number): void {
+  emit(request.onEvent, "app_server_response_ignored", {
+    codex_app_server_pid: request.pid ?? null,
+    request_id: request.requestId,
+    request_method: request.requestMethod,
+    received_id: readProtocolId(payload),
+    received_method: readProtocolMethod(payload),
+    elapsed_ms: Math.max(0, Math.round(elapsedMs))
+  });
+}
+
+function emitProtocolTimeout(request: ProtocolRequestContext, elapsedMs: number): void {
+  emit(request.onEvent, "app_server_response_timeout", {
+    codex_app_server_pid: request.pid ?? null,
+    request_id: request.requestId,
+    request_method: request.requestMethod,
+    timeout_ms: request.timeoutMs,
+    elapsed_ms: Math.max(0, Math.round(elapsedMs))
+  });
+}
+
+function readProtocolId(payload: JsonObject): JsonValue {
+  const id = payload.id;
+  return typeof id === "number" || typeof id === "string" ? id : null;
+}
+
+function readProtocolMethod(payload: JsonObject): JsonValue {
+  const method = payload.method;
+  return typeof method === "string" ? method : null;
 }
 
 async function waitForTurnCompletion(

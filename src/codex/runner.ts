@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -10,9 +11,9 @@ import {
 import { createRunLogEvent, type JsonObject, type RunLogEvent } from "../logging/jsonl.js";
 import type { WorkflowConfig } from "../workflow/config.js";
 import {
-  ensureIssueWorkspace,
   isPathInsideRoot,
   resolveIssueWorkspace,
+  ensureIssueWorkspace,
   type IssueWorkspace,
   type IssueWorkspacePlan
 } from "../workspace/manager.js";
@@ -168,6 +169,40 @@ export interface LiveRunAttemptMetadata {
   priorCleanupProof?: JsonObject;
 }
 
+interface LiveRepoEvidenceGuidance {
+  cwd: string;
+  commands: string[];
+  forbiddenCommands: string[];
+  note: string;
+}
+
+interface LiveDependencyAvailability {
+  verified: boolean;
+  packageJsonPath: string;
+  nodeModulesPath: string;
+  missing: string[];
+}
+
+interface LiveDependencyPolicyGuidance {
+  policy: string;
+  workspaceMode: string;
+  validationCommandsAllowed: boolean;
+  verificationStatus: string;
+  verificationCommands: string[];
+  prohibitedUntilVerified: string[];
+  missing: string[];
+  packageJsonPath: string;
+  nodeModulesPath: string;
+  note: string;
+}
+
+interface LiveExecutableDiscoveryGuidance {
+  policy: string;
+  allowedResolution: string[];
+  prohibitedCommands: string[];
+  note: string;
+}
+
 const DRY_RUN_RISKS = [
   "Codex app-server protocol is not exercised by this dry run.",
   "No repository files are modified by the runner adapter."
@@ -189,6 +224,39 @@ const LIVE_RISKS = [
   "Live Codex app-server execution can mutate the issue workspace and must remain explicitly acknowledged."
 ];
 
+const LIVE_WORKTREE_PROMPT_HEADING = "## Live Git Worktree Evidence";
+const LIVE_DEPENDENCY_PROMPT_HEADING = "## Live Git Worktree Dependency Policy";
+const LIVE_EXECUTABLE_DISCOVERY_PROMPT_HEADING = "## Live Executable Discovery Policy";
+const LIVE_REPO_EVIDENCE_COMMANDS = [
+  "git rev-parse --show-toplevel",
+  "git remote -v",
+  "git status --short --branch --untracked-files=all"
+] as const;
+const FORBIDDEN_SOURCE_CHECKOUT_EVIDENCE_COMMANDS = [String.raw`git -C C:\src\symphony ...`] as const;
+const LIVE_DEPENDENCY_POLICY = "prohibit-package-validation-until-dependencies-verified";
+const LIVE_DEPENDENCY_VERIFICATION_COMMANDS = [
+  String.raw`node -e "const fs=require('fs'); for (const p of ['package.json','node_modules']) { if (!fs.existsSync(p)) process.exit(1); }"`
+] as const;
+const PACKAGE_VALIDATION_COMMANDS_REQUIRING_VERIFIED_DEPENDENCIES = [
+  "npm test",
+  "npm run typecheck",
+  "npm run lint",
+  "npm run build",
+  "npx tsc",
+  "npx vitest"
+] as const;
+const LIVE_EXECUTABLE_DISCOVERY_POLICY = "deterministic-configured-paths-only";
+const ALLOWED_EXECUTABLE_RESOLUTION = [
+  "configured codex.executable",
+  "PATH candidate checks performed by the launcher",
+  "bounded npm Codex package binary paths derived from the configured/PATH npm shim"
+] as const;
+const PROHIBITED_EXECUTABLE_DISCOVERY_COMMANDS = [
+  String.raw`Get-ChildItem C:\Users\rpgmo\.codex -Recurse`,
+  "recursive executable searches outside the live workspace",
+  "recursive executable searches outside deterministic configured executable/package paths"
+] as const;
+
 export function planCodexRun(input: PlanCodexRunInput): CodexRunPlan {
   const issue = normalizeIssue(input.issue);
   const prompt = input.prompt.trim();
@@ -205,7 +273,7 @@ export function planCodexRun(input: PlanCodexRunInput): CodexRunPlan {
     throw new CodexRunnerError("codex_launch_command_invalid", "codex.executable must not be empty.");
   }
 
-  const workspace = resolveIssueWorkspace(input.config.workspace.root, issue.identifier);
+  const workspace = resolveIssueWorkspace(input.config.workspace, issue.identifier);
   const mode = input.mode ?? "dry-run";
   const invocation = buildLaunchInvocation(mode, command, executable, workspace.path);
 
@@ -447,11 +515,7 @@ export function createLiveCodexRunnerAdapter(options: LiveCodexRunnerAdapterOpti
               adapterMode: "live",
               command: plan.invocation.command,
               ...attemptMetadataFields(options.attemptMetadata),
-              workspace: {
-                root: plan.workspace.rootPath,
-                key: plan.workspace.workspaceKey,
-                path: plan.workspace.path
-              },
+              workspace: workspaceEventFields(plan.workspace),
               ...fields
             }),
             { level }
@@ -461,6 +525,9 @@ export function createLiveCodexRunnerAdapter(options: LiveCodexRunnerAdapterOpti
 
       appendEvent("live_issue_started", {
         result: "started",
+        repoEvidence: buildLiveRepoEvidenceGuidance(plan),
+        dependencyPolicy: buildLiveDependencyPolicyGuidance(plan),
+        executableDiscovery: buildLiveExecutableDiscoveryGuidance(),
         timeouts: {
           readTimeoutMs: plan.timeouts.readTimeoutMs,
           turnTimeoutMs: plan.timeouts.turnTimeoutMs,
@@ -470,20 +537,27 @@ export function createLiveCodexRunnerAdapter(options: LiveCodexRunnerAdapterOpti
 
       try {
         const workspace = await prepareLiveWorkspace(plan);
+        const dependencyAvailability = await inspectLiveDependencyAvailability(workspace);
         appendEvent("live_workspace_prepared", {
           result: workspace.createdNow ? "created" : "verified",
           workspace: {
-            root: workspace.rootPath,
-            key: workspace.workspaceKey,
-            path: workspace.path,
+            ...workspaceEventFields(workspace),
             createdNow: workspace.createdNow
+          },
+          dependencyPolicy: buildLiveDependencyPolicyGuidance(plan, dependencyAvailability),
+          diagnostics: {
+            workspace: {
+              mode: workspace.mode,
+              sourcePath: workspace.sourcePath,
+              git: workspace.git
+            }
           }
         });
 
         const client = options.client ?? createStdioCodexAppServerClient();
         const result = await client.run({
           plan,
-          prompt: options.prompt,
+          prompt: buildLiveRunnerPrompt(plan, options.prompt, dependencyAvailability),
           onEvent: (event) => appendAppServerEvent(event, appendEvent)
         });
         appendEvent("live_issue_completed", {
@@ -626,9 +700,173 @@ function unknownBlockedError(): CodexRunnerError {
   return new CodexRunnerError("codex_app_server_contract_unverified", "Codex runner validation failed.");
 }
 
+function buildLiveRunnerPrompt(
+  plan: CodexRunPlan,
+  prompt: string,
+  dependencyAvailability: LiveDependencyAvailability
+): string {
+  let output = prompt.trim();
+
+  if (!output.includes(LIVE_WORKTREE_PROMPT_HEADING)) {
+    output += buildLiveRepoEvidencePromptSection(plan);
+  }
+
+  if (!output.includes(LIVE_DEPENDENCY_PROMPT_HEADING)) {
+    output += buildLiveDependencyPolicyPromptSection(plan, dependencyAvailability);
+  }
+
+  if (!output.includes(LIVE_EXECUTABLE_DISCOVERY_PROMPT_HEADING)) {
+    output += buildLiveExecutableDiscoveryPromptSection();
+  }
+
+  return output;
+}
+
+function buildLiveRepoEvidencePromptSection(plan: CodexRunPlan): string {
+  const guidance = buildLiveRepoEvidenceGuidance(plan);
+  return `
+
+${LIVE_WORKTREE_PROMPT_HEADING}
+
+The Codex thread and turn cwd are set to this live issue workspace:
+${guidance.cwd}
+
+Use the workspace cwd as the repository evidence root. Run repo evidence commands without -C and without source-checkout paths, for example:
+${guidance.commands.map((command) => `- ${command}`).join("\n")}
+
+Do not run source-checkout evidence commands during this git-worktree live run. In particular, do not run:
+${guidance.forbiddenCommands.map((command) => `- ${command}`).join("\n")}
+
+If any approval or retry-without-sandbox prompt appears while collecting repo evidence, stop and report the blocker.`;
+}
+
+function buildLiveRepoEvidenceGuidance(plan: CodexRunPlan): LiveRepoEvidenceGuidance {
+  return {
+    cwd: plan.invocation.cwd,
+    commands: [...LIVE_REPO_EVIDENCE_COMMANDS],
+    forbiddenCommands: [...FORBIDDEN_SOURCE_CHECKOUT_EVIDENCE_COMMANDS],
+    note: "Run git/repo evidence commands from the live workspace cwd; do not target the source checkout."
+  };
+}
+
+function buildLiveDependencyPolicyPromptSection(
+  plan: CodexRunPlan,
+  availability: LiveDependencyAvailability
+): string {
+  const guidance = buildLiveDependencyPolicyGuidance(plan, availability);
+  const status = guidance.validationCommandsAllowed
+    ? "Dependency availability has been verified in this live workspace."
+    : "Dependency availability is not verified in this live workspace.";
+
+  return `
+
+${LIVE_DEPENDENCY_PROMPT_HEADING}
+
+Policy: ${guidance.policy}.
+${status}
+
+Do not run npm/package validation commands in this live git-worktree workspace unless dependency availability is verified in the same workspace. Commands prohibited until verification include:
+${guidance.prohibitedUntilVerified.map((command) => `- ${command}`).join("\n")}
+
+Verify dependency availability with cwd-relative checks before any package validation command:
+${guidance.verificationCommands.map((command) => `- ${command}`).join("\n")}
+
+If dependencies are not verified, report package validation as not run. Do not use npm/package validation commands as an implicit dependency probe.`;
+}
+
+function buildLiveDependencyPolicyGuidance(
+  plan: CodexRunPlan,
+  availability?: LiveDependencyAvailability
+): LiveDependencyPolicyGuidance {
+  const packageJsonPath = availability?.packageJsonPath ?? path.join(plan.workspace.path, "package.json");
+  const nodeModulesPath = availability?.nodeModulesPath ?? path.join(plan.workspace.path, "node_modules");
+  const verificationStatus =
+    availability === undefined ? "pending_workspace_preparation" : availability.verified ? "verified" : "missing";
+
+  return {
+    policy: LIVE_DEPENDENCY_POLICY,
+    workspaceMode: plan.workspace.mode,
+    validationCommandsAllowed: availability?.verified ?? false,
+    verificationStatus,
+    verificationCommands: [...LIVE_DEPENDENCY_VERIFICATION_COMMANDS],
+    prohibitedUntilVerified: [...PACKAGE_VALIDATION_COMMANDS_REQUIRING_VERIFIED_DEPENDENCIES],
+    missing: availability?.missing ?? [],
+    packageJsonPath,
+    nodeModulesPath,
+    note: "Live git-worktree runs do not bootstrap dependencies before app-server launch; package validation commands require explicit dependency verification in the live workspace."
+  };
+}
+
+function buildLiveExecutableDiscoveryPromptSection(): string {
+  const guidance = buildLiveExecutableDiscoveryGuidance();
+  return `
+
+${LIVE_EXECUTABLE_DISCOVERY_PROMPT_HEADING}
+
+Policy: ${guidance.policy}.
+
+Use only deterministic executable resolution from:
+${guidance.allowedResolution.map((item) => `- ${item}`).join("\n")}
+
+Do not run broad worker-driven executable discovery. Prohibited commands and patterns include:
+${guidance.prohibitedCommands.map((command) => `- ${command}`).join("\n")}`;
+}
+
+function buildLiveExecutableDiscoveryGuidance(): LiveExecutableDiscoveryGuidance {
+  return {
+    policy: LIVE_EXECUTABLE_DISCOVERY_POLICY,
+    allowedResolution: [...ALLOWED_EXECUTABLE_RESOLUTION],
+    prohibitedCommands: [...PROHIBITED_EXECUTABLE_DISCOVERY_COMMANDS],
+    note: "The launcher may perform bounded deterministic executable resolution; workers must not recursively search out-of-workspace paths for executables."
+  };
+}
+
+async function inspectLiveDependencyAvailability(workspace: IssueWorkspace): Promise<LiveDependencyAvailability> {
+  const packageJsonPath = path.join(workspace.path, "package.json");
+  const nodeModulesPath = path.join(workspace.path, "node_modules");
+  const missing: string[] = [];
+
+  if (!(await isFile(packageJsonPath))) {
+    missing.push("package.json");
+  }
+  if (!(await isDirectory(nodeModulesPath))) {
+    missing.push("node_modules");
+  }
+
+  return {
+    verified: missing.length === 0,
+    packageJsonPath,
+    nodeModulesPath,
+    missing
+  };
+}
+
+async function isFile(filePath: string): Promise<boolean> {
+  try {
+    return (await stat(filePath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function isDirectory(filePath: string): Promise<boolean> {
+  try {
+    return (await stat(filePath)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 async function prepareLiveWorkspace(plan: CodexRunPlan): Promise<IssueWorkspace> {
   try {
-    const workspace = await ensureIssueWorkspace(plan.workspace.rootPath, plan.issue.identifier);
+    const workspace = await ensureIssueWorkspace(
+      {
+        root: plan.workspace.rootPath,
+        mode: plan.workspace.mode,
+        ...(plan.workspace.sourcePath !== undefined ? { source: plan.workspace.sourcePath } : {})
+      },
+      plan.issue.identifier
+    );
     if (
       path.resolve(workspace.rootPath) !== path.resolve(plan.workspace.rootPath) ||
       workspace.workspaceKey !== plan.workspace.workspaceKey ||
@@ -705,6 +943,16 @@ function mapAppServerErrorCode(code: CodexAppServerError["code"]): CodexRunnerEr
 
 function normalizeEventFields(fields: Record<string, unknown>): JsonObject {
   return dropUndefinedForJson(fields) as JsonObject;
+}
+
+function workspaceEventFields(workspace: IssueWorkspacePlan): Record<string, unknown> {
+  return {
+    root: workspace.rootPath,
+    key: workspace.workspaceKey,
+    path: workspace.path,
+    mode: workspace.mode,
+    sourcePath: workspace.sourcePath
+  };
 }
 
 function attemptMetadataFields(metadata: LiveRunAttemptMetadata | undefined): Record<string, unknown> {

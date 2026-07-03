@@ -101,9 +101,15 @@ describe("Codex app-server stdio client", () => {
     });
     expect(events).toEqual([
       "app_server_started",
+      "app_server_request_sent",
+      "app_server_response_received",
       "app_server_initialized",
+      "app_server_request_sent",
+      "app_server_response_received",
       "thread_started",
       "session_started",
+      "app_server_request_sent",
+      "app_server_response_received",
       "turn_started",
       "turn_completed",
       "app_server_cleanup_completed"
@@ -138,6 +144,39 @@ describe("Codex app-server stdio client", () => {
     expect(transport.readTimeouts).toEqual([50, 30, 10]);
     expect(transport.sent.map((message) => message.method)).toEqual(["initialize"]);
     expect(transport.closed).toBe(true);
+  });
+
+  it("emits protocol request and timeout diagnostics for startup response waits", async () => {
+    const transport = new FakeTransport([]);
+    const events: JsonObject[] = [];
+    const client = createStdioCodexAppServerClient({
+      transportFactory: async () => transport
+    });
+
+    await expect(
+      client.run({
+        plan: livePlan(),
+        prompt: "Prompt text",
+        onEvent: (event) => events.push(event)
+      })
+    ).rejects.toThrow(expect.objectContaining({ code: "response_timeout" }));
+
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          event: "app_server_request_sent",
+          request_id: 1,
+          request_method: "initialize",
+          timeout_ms: 50
+        }),
+        expect.objectContaining({
+          event: "app_server_response_timeout",
+          request_id: 1,
+          request_method: "initialize",
+          timeout_ms: 50
+        })
+      ])
+    );
   });
 
   it("captures bounded startup stderr diagnostics in cleanup evidence", async () => {

@@ -29,6 +29,43 @@ describe("Codex executable launcher resolution", () => {
     );
   });
 
+  it("resolves Windows npm Codex shims to the packaged direct binary", async () => {
+    const npmPrefix = String.raw`C:\Users\dev\AppData\Roaming\npm`;
+    const extensionlessShim = path.win32.join(npmPrefix, "codex");
+    const shellShim = path.win32.join(npmPrefix, "codex.cmd");
+    const packagedBinary = path.win32.join(
+      npmPrefix,
+      "node_modules",
+      "@openai",
+      "codex",
+      "node_modules",
+      "@openai",
+      "codex-win32-x64",
+      "vendor",
+      "x86_64-pc-windows-msvc",
+      "bin",
+      "codex.exe"
+    );
+
+    const resolution = await resolveCodexExecutableForSpawn("codex", {
+      platform: "win32",
+      env: {
+        PATH: npmPrefix,
+        PATHEXT: ".EXE;.CMD"
+      },
+      accessFile: fakeAccess([extensionlessShim, shellShim, packagedBinary])
+    });
+
+    expect(resolution).toEqual({
+      requestedExecutable: "codex",
+      resolvedExecutable: packagedBinary,
+      platform: "win32",
+      source: "path",
+      pathCandidates: [extensionlessShim, shellShim, packagedBinary],
+      rejectedCandidates: [extensionlessShim]
+    });
+  });
+
   it("rejects Windows npm shell shims instead of treating them as direct executables", async () => {
     const shellShim = String.raw`C:\Users\dev\AppData\Roaming\npm\codex.cmd`;
 
