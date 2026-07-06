@@ -4,10 +4,11 @@ import path from "node:path";
 
 import { runCli } from "../src/cli/commands.js";
 import type { CodexAppServerClient } from "../src/codex/appServerClient.js";
+import { createBoundedGitRepo } from "./helpers/git.js";
 
 describe("runner CLI one-shot live guardrails", () => {
   it("requires explicit acknowledgement before creating an app-server client", async () => {
-    const tempDir = await setupLiveCliFixture();
+    const tempDir = await setupLiveCliFixture({ gitBacked: false });
     try {
       let clientCreated = false;
       const output = await runCliCollectingOutput(
@@ -39,7 +40,7 @@ describe("runner CLI one-shot live guardrails", () => {
   });
 
   it("requires exactly one expected ready issue identifier before live execution", async () => {
-    const tempDir = await setupLiveCliFixture();
+    const tempDir = await setupLiveCliFixture({ gitBacked: false });
     try {
       let clientCreated = false;
       const output = await runCliCollectingOutput(
@@ -122,11 +123,18 @@ describe("runner CLI one-shot live guardrails", () => {
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 });
 
-async function setupLiveCliFixture(): Promise<string> {
+async function setupLiveCliFixture(options: { gitBacked?: boolean } = {}): Promise<string> {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "symphony-live-cli-test-"));
+  const sourcePath = options.gitBacked === false ? null : await createBoundedGitRepo(tempDir);
+  const workspaceConfig =
+    sourcePath === null
+      ? "  root: workspaces"
+      : `  mode: git-worktree
+  root: workspaces
+  source: ${sourcePath.replace(/\\/g, "/")}`;
   await writeFile(
     path.join(tempDir, "WORKFLOW.md"),
     `---
@@ -138,7 +146,7 @@ tracker:
 agent:
   max_concurrent_agents: 2
 workspace:
-  root: workspaces
+${workspaceConfig}
 codex:
   command: fake-codex app-server
 ---

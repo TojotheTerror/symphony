@@ -26,6 +26,7 @@ describe("workflow config validation", () => {
     expect(config.agent.maxTurns).toBe(20);
     expect(config.codex.command).toBe("codex app-server");
     expect(config.workspace.root).toBe(path.join(os.tmpdir(), "symphony_workspaces"));
+    expect(config.workspace.mode).toBe("directory");
   });
 
   it("accepts project slug scoping and normalizes required labels", () => {
@@ -94,6 +95,61 @@ describe("workflow config validation", () => {
     );
 
     expect(config.workspace.root).toBe(path.join(os.tmpdir(), "repo", "workspaces"));
+  });
+
+  it("requires explicit source only for git-worktree mode", () => {
+    expect(() =>
+      validateWorkflowConfig({
+        tracker: {
+          kind: "linear",
+          project_id: "project-1",
+          required_labels: ["symphony-ready"]
+        },
+        workspace: {
+          mode: "git-worktree"
+        }
+      })
+    ).toThrow(expect.objectContaining({ code: "workflow_config_invalid" }));
+
+    expect(() =>
+      validateWorkflowConfig({
+        tracker: {
+          kind: "linear",
+          project_id: "project-1",
+          required_labels: ["symphony-ready"]
+        },
+        workspace: {
+          mode: "directory",
+          source: "repo"
+        }
+      })
+    ).toThrow(expect.objectContaining({ code: "workflow_config_invalid" }));
+  });
+
+  it("resolves git-worktree source relative to the workflow file directory", () => {
+    const config = validateWorkflowConfig(
+      {
+        tracker: {
+          kind: "linear",
+          project_id: "project-1",
+          required_labels: ["symphony-ready"]
+        },
+        workspace: {
+          mode: "git-worktree",
+          root: "workspaces",
+          source: "source-repo"
+        }
+      },
+      {
+        workflowFilePath: path.join(os.tmpdir(), "repo", "WORKFLOW.md")
+      }
+    );
+
+    expect(config.workspace).toEqual({
+      mode: "git-worktree",
+      root: path.join(os.tmpdir(), "repo", "workspaces"),
+      source: path.join(os.tmpdir(), "repo", "source-repo")
+    });
   });
 
   it("resolves env-backed workspace roots only when explicitly referenced", () => {

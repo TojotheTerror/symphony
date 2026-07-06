@@ -2,12 +2,16 @@ import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { execa } from "execa";
+
 import {
+  ensureGitWorktreeWorkspace,
   ensureIssueWorkspace,
   isPathInsideRoot,
   resolveIssueWorkspace,
   sanitizeWorkspaceKey
 } from "../src/workspace/manager.js";
+import { createBoundedGitRepo } from "./helpers/git.js";
 
 describe("workspace manager", () => {
   it("sanitizes issue identifiers into deterministic workspace keys", () => {
@@ -67,4 +71,98 @@ describe("workspace manager", () => {
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("creates a git worktree workspace and validates repo provenance from that workspace", async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "symphony-git-workspace-test-"));
+    try {
+      const sourcePath = await createBoundedGitRepo(tempDir);
+      const created = await ensureGitWorktreeWorkspace({
+        root: path.join(tempDir, "workspaces"),
+        issueIdentifier: "CODEX-78",
+        sourcePath
+      });
+
+      expect(created).toMatchObject({
+        createdNow: true,
+        mode: "git-worktree",
+        sourcePath,
+        workspaceKey: "CODEX-78",
+        provenance: {
+          topLevel: created.path,
+          statusShort: ""
+        }
+      });
+      await expect(stat(path.join(created.path, ".git"))).resolves.toBeTruthy();
+
+      const reused = await ensureGitWorktreeWorkspace({
+        root: path.join(tempDir, "workspaces"),
+        issueIdentifier: "CODEX-78",
+        sourcePath
+      });
+      expect(reused.createdNow).toBe(false);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("fails closed when an existing workspace is a separate repo instead of a source worktree", async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "symphony-git-workspace-test-"));
+    try {
+      const sourcePath = await createBoundedGitRepo(tempDir, "source");
+      await createBoundedGitRepo(path.join(tempDir, "workspaces"), "CODEX-78");
+
+      await expect(
+        ensureGitWorktreeWorkspace({
+          root: path.join(tempDir, "workspaces"),
+          issueIdentifier: "CODEX-78",
+          sourcePath
+        })
+      ).rejects.toThrow(expect.objectContaining({ code: "workspace_git_worktree_mismatch" }));
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("fails closed when git workspace remotes allow upstream pushes", async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "symphony-git-workspace-test-"));
+    try {
+      const sourcePath = await createBoundedGitRepo(tempDir);
+      await execa("git", ["remote", "set-url", "--push", "upstream", "https://github.com/openai/symphony.git"], {
+        cwd: sourcePath
+      });
+
+      await expect(
+        ensureGitWorktreeWorkspace({
+          root: path.join(tempDir, "workspaces"),
+          issueIdentifier: "CODEX-78",
+          sourcePath
+        })
+      ).rejects.toThrow(expect.objectContaining({ code: "workspace_git_remote_invalid" }));
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("fails closed when the git workspace is dirty", async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "symphony-git-workspace-test-"));
+    try {
+      const sourcePath = await createBoundedGitRepo(tempDir);
+      const workspace = await ensureGitWorktreeWorkspace({
+        root: path.join(tempDir, "workspaces"),
+        issueIdentifier: "CODEX-78",
+        sourcePath
+      });
+      await writeFile(path.join(workspace.path, "dirty.txt"), "dirty\n", "utf8");
+
+      await expect(
+        ensureGitWorktreeWorkspace({
+          root: path.join(tempDir, "workspaces"),
+          issueIdentifier: "CODEX-78",
+          sourcePath
+        })
+      ).rejects.toThrow(expect.objectContaining({ code: "workspace_git_status_dirty" }));
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
