@@ -10,10 +10,11 @@ import {
 import { createRunLogEvent, type JsonObject, type RunLogEvent } from "../logging/jsonl.js";
 import type { WorkflowConfig } from "../workflow/config.js";
 import {
-  ensureIssueWorkspace,
+  ensureGitWorktreeWorkspace,
   isPathInsideRoot,
   resolveIssueWorkspace,
-  type IssueWorkspace,
+  WorkspaceError,
+  type GitIssueWorkspace,
   type IssueWorkspacePlan
 } from "../workspace/manager.js";
 
@@ -39,7 +40,8 @@ export type CodexRunnerErrorCode =
   | "codex_prompt_empty"
   | "codex_workspace_cwd_mismatch"
   | "codex_workspace_outside_root"
-  | "codex_workspace_preparation_failed";
+  | "codex_workspace_preparation_failed"
+  | "codex_workspace_provenance_failed";
 
 export class CodexRunnerError extends Error {
   readonly code: CodexRunnerErrorCode;
@@ -96,6 +98,8 @@ export interface CodexRunPlan {
   mode: CodexRunnerMode;
   issue: CodexRunIssue;
   workspace: IssueWorkspacePlan;
+  workspaceMode: "directory" | "git-worktree";
+  workspaceSourcePath?: string;
   invocation: CodexLaunchInvocation;
   prompt: CodexPromptEvidence;
   timeouts: CodexRunTimeouts;
@@ -183,6 +187,7 @@ export function planCodexRun(input: PlanCodexRunInput): CodexRunPlan {
 
   const workspace = resolveIssueWorkspace(input.config.workspace.root, issue.identifier);
   const mode = input.mode ?? "dry-run";
+  const workspaceMode = input.config.workspace.mode;
   const invocation: CodexLaunchInvocation = {
     executable: "bash",
     args: ["-lc", command],
@@ -193,6 +198,8 @@ export function planCodexRun(input: PlanCodexRunInput): CodexRunPlan {
     mode,
     issue,
     workspace,
+    workspaceMode,
+    ...(input.config.workspace.source !== undefined ? { workspaceSourcePath: input.config.workspace.source } : {}),
     invocation,
     prompt: {
       length: prompt.length,
@@ -373,7 +380,18 @@ export function createLiveCodexRunnerAdapter(options: LiveCodexRunnerAdapterOpti
             root: workspace.rootPath,
             key: workspace.workspaceKey,
             path: workspace.path,
-            createdNow: workspace.createdNow
+            createdNow: workspace.createdNow,
+            mode: plan.workspaceMode,
+            ...(workspace.mode === "git-worktree"
+              ? {
+                  sourcePath: workspace.sourcePath,
+                  repoEvidence: {
+                    topLevel: workspace.provenance.topLevel,
+                    statusShort: workspace.provenance.statusShort,
+                    remotes: workspace.provenance.remotes
+                  }
+                }
+              : {})
           }
         });
 
@@ -523,9 +541,27 @@ function unknownBlockedError(): CodexRunnerError {
   return new CodexRunnerError("codex_app_server_contract_unverified", "Codex runner validation failed.");
 }
 
-async function prepareLiveWorkspace(plan: CodexRunPlan): Promise<IssueWorkspace> {
+async function prepareLiveWorkspace(plan: CodexRunPlan): Promise<GitIssueWorkspace> {
+  if (plan.workspaceMode !== "git-worktree") {
+    throw new CodexRunnerError(
+      "codex_workspace_provenance_failed",
+      "Live Codex launch requires workspace.mode: git-worktree."
+    );
+  }
+
+  if (plan.workspaceSourcePath === undefined) {
+    throw new CodexRunnerError(
+      "codex_workspace_provenance_failed",
+      "Live Codex launch requires workspace.source for git-worktree mode."
+    );
+  }
+
   try {
-    const workspace = await ensureIssueWorkspace(plan.workspace.rootPath, plan.issue.identifier);
+    const workspace = await ensureGitWorktreeWorkspace({
+      root: plan.workspace.rootPath,
+      issueIdentifier: plan.issue.identifier,
+      sourcePath: plan.workspaceSourcePath
+    });
     if (
       path.resolve(workspace.rootPath) !== path.resolve(plan.workspace.rootPath) ||
       workspace.workspaceKey !== plan.workspace.workspaceKey ||
@@ -541,6 +577,10 @@ async function prepareLiveWorkspace(plan: CodexRunPlan): Promise<IssueWorkspace>
   } catch (error) {
     if (error instanceof CodexRunnerError) {
       throw error;
+    }
+
+    if (error instanceof WorkspaceError) {
+      throw new CodexRunnerError("codex_workspace_provenance_failed", error.message);
     }
 
     const message = error instanceof Error ? error.message : String(error);

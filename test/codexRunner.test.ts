@@ -12,6 +12,7 @@ import {
 } from "../src/codex/runner.js";
 import type { CodexAppServerClient } from "../src/codex/appServerClient.js";
 import { validateWorkflowConfig } from "../src/workflow/config.js";
+import { createBoundedGitRepo } from "./helpers/git.js";
 
 const config = validateWorkflowConfig({
   tracker: {
@@ -105,6 +106,7 @@ describe("Codex runner adapter contract", () => {
   it("prepares the live workspace before running a live adapter with acknowledgement", async () => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "symphony-live-runner-test-"));
     try {
+      const sourcePath = await createBoundedGitRepo(tempDir);
       const liveConfig = validateWorkflowConfig({
         tracker: {
           kind: "linear",
@@ -118,7 +120,9 @@ describe("Codex runner adapter contract", () => {
           stall_timeout_ms: 2000
         },
         workspace: {
-          root: path.join(tempDir, "workspaces")
+          mode: "git-worktree",
+          root: path.join(tempDir, "workspaces"),
+          source: sourcePath
         }
       });
       const plan = planCodexRun({
@@ -189,9 +193,74 @@ describe("Codex runner adapter contract", () => {
           root: plan.workspace.rootPath,
           key: plan.workspace.workspaceKey,
           path: plan.workspace.path,
-          createdNow: true
+          createdNow: true,
+          mode: "git-worktree",
+          sourcePath,
+          repoEvidence: {
+            topLevel: plan.workspace.path,
+            statusShort: ""
+          }
         }
       });
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("fails closed before app-server client creation when live workspace is not git-backed", async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "symphony-live-runner-test-"));
+    try {
+      const liveConfig = validateWorkflowConfig({
+        tracker: {
+          kind: "linear",
+          project_id: "project-1",
+          required_labels: ["symphony-ready"]
+        },
+        workspace: {
+          root: path.join(tempDir, "workspaces")
+        }
+      });
+      const plan = planCodexRun({
+        config: liveConfig,
+        issue: {
+          id: "issue-1",
+          identifier: "CODEX-78",
+          title: "Add git-backed live workspace provenance gate"
+        },
+        prompt: "Prompt",
+        mode: "live"
+      });
+      let clientCalled = false;
+      const client: CodexAppServerClient = {
+        async run() {
+          clientCalled = true;
+          throw new Error("client should not run");
+        }
+      };
+
+      const result = await runCodexPlan(
+        plan,
+        createLiveCodexRunnerAdapter({
+          acknowledged: true,
+          prompt: "Prompt",
+          client
+        }),
+        { allowLive: true }
+      );
+
+      expect(clientCalled).toBe(false);
+      expect(result).toMatchObject({
+        mode: "live",
+        exitState: "failed",
+        error: {
+          code: "codex_workspace_provenance_failed",
+          message: "Live Codex launch requires workspace.mode: git-worktree."
+        }
+      });
+      expect(result.events?.map((event) => event.event)).toEqual([
+        "live_issue_started",
+        "live_issue_failed"
+      ]);
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
